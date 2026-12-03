@@ -1,0 +1,159 @@
+#!/data/data/com.termux/files/usr/bin/env bash
+# recents: Terminal-based Recent Apps switcher with fzf (continuous loop on kill)
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)"
+MARKS_FILE="${KBDLAYER_MARKS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/kbdlayer/marks.conf}"
+
+if [[ -z "${KBD_MARK:-}" ]]; then
+    if [[ -x "$SCRIPT_DIR/kbd-mark" ]]; then
+        KBD_MARK="$SCRIPT_DIR/kbd-mark"
+    elif command -v kbd-mark >/dev/null 2>&1; then
+        KBD_MARK="$(command -v kbd-mark)"
+    else
+        KBD_MARK="$HOME/kbdlayer/kbd-mark"
+    fi
+fi
+
+declare -A mark_by_cmp
+
+load_marks() {
+    mark_by_cmp=()
+    [[ -r "$MARKS_FILE" ]] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        [[ -n "$k" && "$k" != \#* && -n "$v" ]] || continue
+        mark_by_cmp["$v"]="$k"
+    done < "$MARKS_FILE"
+}
+
+# Pure-shell parser for `dumpsys activity recents`.
+# Output format (tab-separated): TID <TAB> BADGE <TAB> CMP <TAB> PKG
+# No python3, no awk, no sed, no tr.
+parse_recents() {
+    local line tid="" cmp="" pkg="" in_task=0
+    local -a tids cmps pkgs
+    local -A seen
+
+    while IFS= read -r line; do
+        # Task header line: "  * Recent #N: Task{HASH #TID ..."
+        if [[ "$line" == *'* Recent #'*': Task{'* ]]; then
+            in_task=1; tid=""; cmp=""; pkg=""
+            # Extract numeric task ID: after last ' #' before the space/closing brace
+            local tmp="${line#*\{}"           # strip up to first '{'
+            tmp="${tmp#* \#}"                 # strip up to ' #'
+            tid="${tmp%%[^0-9]*}"             # keep only leading digits
+            continue
+        fi
+
+        [[ $in_task -eq 0 ]] && continue
+
+        # cmp= field — appears on the "intent={...}" line or standalone
+        if [[ -z "$cmp" && "$line" == *'cmp='* ]]; then
+            local seg="${line#*cmp=}"
+            cmp="${seg%% *}"                  # stop at space
+            cmp="${cmp%%\}*}"                 # or '}'
+
+            # pkg= on same line takes priority; else derive from cmp
+            if [[ "$line" == *'pkg='* ]]; then
+                seg="${line#*pkg=}"
+                pkg="${seg%% *}"
+                pkg="${pkg%%\}*}"
+            else
+                pkg="${cmp%%/*}"
+            fi
+
+            # Skip system UI / launcher entries
+            if [[ "$cmp" == *RecentsActivity* || "$cmp" == *FallbackHome* ||
+                  "$cmp" == *com.android.systemui* ]]; then
+                in_task=0; cmp=""; continue
+            fi
+
+            # Deduplicate by cmp
+            if [[ -z "${seen[$cmp]+set}" ]]; then
+                seen[$cmp]=1
+                tids+=("$tid")
+                cmps+=("$cmp")
+                pkgs+=("$pkg")
+            fi
+            in_task=0
+        fi
+    done
+
+    local i badge
+    for i in "${!tids[@]}"; do
+        if [[ -n "${mark_by_cmp[${cmps[$i]}]+set}" ]]; then
+            badge="[${mark_by_cmp[${cmps[$i]}]}]"
+        else
+            badge="[-]"
+        fi
+        # Tab-separated so IFS=$'\t' read can split cleanly on selection
+        printf '%s\t%s\t%s\t%s\n' "${tids[$i]}" "$badge" "${cmps[$i]}" "${pkgs[$i]}"
+    done
+}
+
+while true; do
+    load_marks
+    task_list=$(su -c "dumpsys activity recents" 2>/dev/null | parse_recents)
+
+    if [[ -z "$task_list" ]]; then
+        printf 'No recent tasks found.\n'
+        break
+    fi
+
+    # fzf: show fields 2 (badge), 3 (cmp), 4 (pkg); delimiter is tab
+    # herestring avoids the echo fork
+    selected=$(fzf \
+        --delimiter=$'\t' \
+        --with-nth=2,3,4 \
+        --prompt="Switch Task > " \
+        --header="Enter: Switch | Tab: Mark [1-9] | Ctrl-U: Unmark | Ctrl-F: Freeform | Ctrl-K: Kill | Esc: Exit" \
+        --expect=tab,ctrl-u,ctrl-f,ctrl-k \
+        --height=45% \
+        --reverse \
+        --no-mouse \
+        <<< "$task_list")
+
+    [[ -z "$selected" ]] && break
+
+    # Pure-shell split on newline — no head/sed forks
+    key="${selected%%$'\n'*}"
+    raw_line="${selected#*$'\n'}"
+    raw_line="${raw_line%%$'\n'*}"
+
+    [[ -z "$raw_line" ]] && break
+
+    # Tab-delimited split — no awk/cut forks
+    IFS=$'\t' read -r local_tid badge cmp pkg <<< "$raw_line"
+
+    [[ -z "$cmp" ]] && continue
+
+    case "$key" in
+        tab)
+            printf 'Mark %s -> slot [1-9] (0/Esc cancel): ' "$cmp"
+            IFS= read -rsn1 slot
+            printf '\n'
+            if [[ "$slot" =~ ^[1-9]$ ]]; then
+                KBDLAYER_MARKS_FILE="$MARKS_FILE" "$KBD_MARK" set "$slot" "$cmp"
+            fi
+            ;;
+        ctrl-u)
+            KBDLAYER_MARKS_FILE="$MARKS_FILE" "$KBD_MARK" unset "$cmp"
+            ;;
+        ctrl-k)
+            printf 'Removing task #%s and killing %s...\n' "$local_tid" "$pkg"
+            su -c "cmd activity stack remove $local_tid; am force-stop $pkg" >/dev/null 2>&1
+            sleep 0.2
+            # Loop continues — re-queries recents
+            ;;
+        ctrl-f)
+            printf 'Launching %s in Freeform mode...\n' "$cmp"
+            su -c "am start --windowingMode 5 -n $cmp"
+            break
+            ;;
+        *)
+            printf 'Switching to %s...\n' "$cmp"
+            su -c "am start --activity-reorder-to-front -n $cmp"
+            break
+            ;;
+    esac
+done

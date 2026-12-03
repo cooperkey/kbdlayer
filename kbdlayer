@@ -1,12 +1,15 @@
 #!/data/data/com.termux/files/usr/bin/sh
 set -eu
 
-REPO_DIR="/data/data/com.termux/files/home/kbdlayer"
+REPO_DIR="${KBDLAYER_REPO_DIR:-$(dirname "$(readlink -f "$0")")}"
 BIN_SRC="$REPO_DIR/target/release/kbdlayer"
-BIN_DST="/data/adb/kbdlayer/kbdlayer"
-CONF_FILE="/data/data/com.termux/files/home/.config/kbdlayer/config.conf"
-PID_FILE="/data/local/tmp/kbdlayer.pid"
-LOG_FILE="/data/local/tmp/kbdlayer.log"
+BIN_DIR="${KBDLAYER_BIN_DIR:-/data/adb/kbdlayer}"
+BIN_DST="$BIN_DIR/kbdlayer"
+MARK_SRC="$REPO_DIR/kbd-mark"
+MARK_DST="$BIN_DIR/kbd-mark"
+CONF_FILE="${KBDLAYER_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/kbdlayer/config.conf}"
+PID_FILE="${KBDLAYER_PID_FILE:-/data/local/tmp/kbdlayer.pid}"
+LOG_FILE="${KBDLAYER_LOG_FILE:-/data/local/tmp/kbdlayer.log}"
 
 get_pid() {
     su -c "cat '$PID_FILE' 2>/dev/null || true" | tr -d '[:space:]'
@@ -20,9 +23,9 @@ is_running() {
 cmd_build() {
     echo "[*] Building release binary in $REPO_DIR..."
     (cd "$REPO_DIR" && cargo build --release)
-    echo "[*] Installing to $BIN_DST..."
-    su -c "mkdir -p /data/adb/kbdlayer && cp '$BIN_SRC' '$BIN_DST' && chmod 755 '$BIN_DST' && chown root:root '$BIN_DST'"
-    echo "[+] Installed: $BIN_DST"
+    echo "[*] Installing to $BIN_DST and $MARK_DST..."
+    su -c "mkdir -p '$BIN_DIR' && cp '$BIN_SRC' '$BIN_DST.tmp' && chmod 755 '$BIN_DST.tmp' && chown root:root '$BIN_DST.tmp' && mv -f '$BIN_DST.tmp' '$BIN_DST' && cp '$MARK_SRC' '$MARK_DST.tmp' && chmod 755 '$MARK_DST.tmp' && chown root:root '$MARK_DST.tmp' && mv -f '$MARK_DST.tmp' '$MARK_DST'"
+    echo "[+] Installed: $BIN_DST, $MARK_DST"
 }
 
 cmd_test_config() {

@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::raw::c_void;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +23,9 @@ pub const POLLNVAL: i16 = 0x20;
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGTERM: i32 = 15;
+const SIGCHLD: i32 = 17;
+const SA_NOCLDWAIT: u32 = 0x2;
+const SIG_IGN: usize = 1;
 
 pub const EINTR: i32 = 4;
 pub const EAGAIN: i32 = 11;
@@ -143,7 +147,33 @@ pub fn install_signal_handlers() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
+
+    // Reap fire-and-forget child commands automatically without creating zombies.
+    let chld_sa = SigAction {
+        sa_flags: SA_NOCLDWAIT,
+        _pad: 0,
+        sa_handler: SIG_IGN,
+        sa_mask: 0,
+        sa_restorer: 0,
+    };
+    let rc = unsafe { sigaction(SIGCHLD, &chld_sa, std::ptr::null_mut()) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
+}
+
+pub fn spawn_detached(cmd: &str) {
+    if let Err(e) = Command::new("/system/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        eprintln!("[kbdlayer] failed to spawn `{cmd}`: {e}");
+    }
 }
 
 pub fn daemonize(pid_path: &str, log_path: &str) -> io::Result<()> {

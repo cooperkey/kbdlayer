@@ -1,12 +1,25 @@
-//! Zero-allocation active-key state machine for layered and static remapping.
+//! Zero-allocation active-key state machine for layered, static, and exec actions.
 
-use crate::config::{Config, TapAction};
+use crate::config::{Action, Config, TapAction};
 use crate::keycodes::KEY_MAX;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineEvent {
+    Key(u16, i32),
+    Exec(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveKey {
+    None,
+    Key(u16),
+    Suppressed,
+}
 
 pub struct Engine {
     config: Config,
-    /// Virtual output code currently held for each physical scancode.
-    active_output: [Option<u16>; KEY_MAX + 1],
+    /// Virtual action currently active for each physical scancode.
+    active_output: [ActiveKey; KEY_MAX + 1],
     layer_held: Vec<bool>,
     layer_used: Vec<bool>,
 }
@@ -16,7 +29,7 @@ impl Engine {
         let n_layers = config.layers.len();
         Self {
             config,
-            active_output: [None; KEY_MAX + 1],
+            active_output: [ActiveKey::None; KEY_MAX + 1],
             layer_held: vec![false; n_layers],
             layer_used: vec![false; n_layers],
         }
@@ -26,8 +39,8 @@ impl Engine {
         &self.config
     }
 
-    /// Translates one physical `EV_KEY` event into `(virtual_code, value)` events.
-    pub fn process_key(&mut self, code: u16, value: i32, out: &mut Vec<(u16, i32)>) {
+    /// Translates one physical `EV_KEY` event into virtual key or exec events.
+    pub fn process_key(&mut self, code: u16, value: i32, out: &mut Vec<EngineEvent>) {
         out.clear();
         let idx = usize::from(code);
         if idx > KEY_MAX {
@@ -46,8 +59,8 @@ impl Engine {
                         self.layer_held[lidx] = false;
                         if !self.layer_used[lidx] {
                             if let TapAction::Key(tap_code) = self.config.layers[lidx].tap {
-                                out.push((tap_code, 1));
-                                out.push((tap_code, 0));
+                                out.push(EngineEvent::Key(tap_code, 1));
+                                out.push(EngineEvent::Key(tap_code, 0));
                             }
                         }
                     }
@@ -60,46 +73,57 @@ impl Engine {
         match value {
             1 => {
                 // Guard against duplicate key-down without prior release.
-                if let Some(prev) = self.active_output[idx].take() {
-                    out.push((prev, 0));
+                if let ActiveKey::Key(prev) = self.active_output[idx] {
+                    out.push(EngineEvent::Key(prev, 0));
                 }
+                self.active_output[idx] = ActiveKey::None;
+
                 for (lidx, held) in self.layer_held.iter().enumerate() {
                     if *held {
                         self.layer_used[lidx] = true;
                     }
                 }
-                let target = self.resolve_binding(idx);
-                self.active_output[idx] = Some(target);
-                out.push((target, 1));
+                match self.resolve_binding(idx) {
+                    Action::Key(target) => {
+                        self.active_output[idx] = ActiveKey::Key(target);
+                        out.push(EngineEvent::Key(target, 1));
+                    }
+                    Action::Exec(cmd) => {
+                        self.active_output[idx] = ActiveKey::Suppressed;
+                        out.push(EngineEvent::Exec(cmd));
+                    }
+                }
             }
             2 => {
-                if let Some(target) = self.active_output[idx] {
-                    out.push((target, 2));
+                if let ActiveKey::Key(target) = self.active_output[idx] {
+                    out.push(EngineEvent::Key(target, 2));
                 }
             }
             0 => {
-                if let Some(target) = self.active_output[idx].take() {
-                    out.push((target, 0));
+                if let ActiveKey::Key(target) = self.active_output[idx] {
+                    out.push(EngineEvent::Key(target, 0));
                 }
+                self.active_output[idx] = ActiveKey::None;
             }
             _ => {}
         }
     }
 
     /// Emits synthetic key-up events for any pressed virtual keys and clears layer state.
-    pub fn release_all(&mut self, out: &mut Vec<(u16, i32)>) {
+    pub fn release_all(&mut self, out: &mut Vec<EngineEvent>) {
         out.clear();
         for slot in &mut self.active_output {
-            if let Some(target) = slot.take() {
-                out.push((target, 0));
+            if let ActiveKey::Key(target) = *slot {
+                out.push(EngineEvent::Key(target, 0));
             }
+            *slot = ActiveKey::None;
         }
         self.layer_held.fill(false);
         self.layer_used.fill(false);
     }
 
     /// Swaps in a validated config after flushing currently held virtual keys.
-    pub fn reload_config(&mut self, new_config: Config, out: &mut Vec<(u16, i32)>) {
+    pub fn reload_config(&mut self, new_config: Config, out: &mut Vec<EngineEvent>) {
         self.release_all(out);
         let n_layers = new_config.layers.len();
         self.config = new_config;
@@ -109,15 +133,15 @@ impl Engine {
         self.layer_used.fill(false);
     }
 
-    fn resolve_binding(&self, phys_idx: usize) -> u16 {
+    fn resolve_binding(&self, phys_idx: usize) -> Action {
         for (lidx, held) in self.layer_held.iter().enumerate() {
             if *held {
-                if let Some(mapped) = self.config.layers[lidx].bindings[phys_idx] {
-                    return mapped;
+                if let Some(action) = &self.config.layers[lidx].bindings[phys_idx] {
+                    return action.clone();
                 }
             }
         }
-        self.config.remaps[phys_idx].unwrap_or(phys_idx as u16)
+        Action::Key(self.config.remaps[phys_idx].unwrap_or(phys_idx as u16))
     }
 }
 
@@ -139,6 +163,7 @@ KEY_H = KEY_LEFT
 KEY_J = KEY_DOWN
 KEY_K = KEY_UP
 KEY_L = KEY_RIGHT
+KEY_1 = exec /data/adb/kbdlayer/kbd-mark switch 1
 "#;
 
     #[test]
@@ -154,11 +179,11 @@ KEY_L = KEY_RIGHT
         // Press H(35), J(36), K(37), L(38)
         for (phys, virt) in [(35, 105), (36, 108), (37, 103), (38, 106)] {
             eng.process_key(phys, 1, &mut out);
-            assert_eq!(out, vec![(virt, 1)]);
+            assert_eq!(out, vec![EngineEvent::Key(virt, 1)]);
             eng.process_key(phys, 2, &mut out);
-            assert_eq!(out, vec![(virt, 2)]);
+            assert_eq!(out, vec![EngineEvent::Key(virt, 2)]);
             eng.process_key(phys, 0, &mut out);
-            assert_eq!(out, vec![(virt, 0)]);
+            assert_eq!(out, vec![EngineEvent::Key(virt, 0)]);
         }
 
         // Release Lang -> suppressed (tap = none)
@@ -174,7 +199,7 @@ KEY_L = KEY_RIGHT
 
         eng.process_key(122, 1, &mut out);
         eng.process_key(35, 1, &mut out); // H -> KEY_LEFT down
-        assert_eq!(out, vec![(105, 1)]);
+        assert_eq!(out, vec![EngineEvent::Key(105, 1)]);
 
         // Release Lang BEFORE releasing H
         eng.process_key(122, 0, &mut out);
@@ -182,7 +207,7 @@ KEY_L = KEY_RIGHT
 
         // Releasing H must emit KEY_LEFT up (105, 0), NOT KEY_H up (35, 0)
         eng.process_key(35, 0, &mut out);
-        assert_eq!(out, vec![(105, 0)]);
+        assert_eq!(out, vec![EngineEvent::Key(105, 0)]);
     }
 
     #[test]
@@ -192,17 +217,17 @@ KEY_L = KEY_RIGHT
         let mut out = Vec::new();
 
         eng.process_key(42, 1, &mut out); // LEFTSHIFT down
-        assert_eq!(out, vec![(42, 1)]);
+        assert_eq!(out, vec![EngineEvent::Key(42, 1)]);
         eng.process_key(122, 1, &mut out); // Lang down
         assert!(out.is_empty());
         eng.process_key(35, 1, &mut out); // H -> LEFT down
-        assert_eq!(out, vec![(105, 1)]);
+        assert_eq!(out, vec![EngineEvent::Key(105, 1)]);
         eng.process_key(35, 0, &mut out);
-        assert_eq!(out, vec![(105, 0)]);
+        assert_eq!(out, vec![EngineEvent::Key(105, 0)]);
         eng.process_key(122, 0, &mut out);
         assert!(out.is_empty());
         eng.process_key(42, 0, &mut out); // LEFTSHIFT up
-        assert_eq!(out, vec![(42, 0)]);
+        assert_eq!(out, vec![EngineEvent::Key(42, 0)]);
     }
 
     #[test]
@@ -221,12 +246,12 @@ KEY_H = KEY_LEFT
         eng.process_key(122, 1, &mut out);
         assert!(out.is_empty());
         eng.process_key(122, 0, &mut out);
-        assert_eq!(out, vec![(122, 1), (122, 0)]);
+        assert_eq!(out, vec![EngineEvent::Key(122, 1), EngineEvent::Key(122, 0)]);
 
         // Use Lang + H, then release Lang -> no tap emitted
         eng.process_key(122, 1, &mut out);
         eng.process_key(35, 1, &mut out);
-        assert_eq!(out, vec![(105, 1)]);
+        assert_eq!(out, vec![EngineEvent::Key(105, 1)]);
         eng.process_key(35, 0, &mut out);
         eng.process_key(122, 0, &mut out);
         assert!(out.is_empty());
@@ -239,9 +264,55 @@ KEY_H = KEY_LEFT
         let mut out = Vec::new();
 
         eng.process_key(58, 1, &mut out); // CAPSLOCK -> ESC
-        assert_eq!(out, vec![(1, 1)]);
+        assert_eq!(out, vec![EngineEvent::Key(1, 1)]);
         eng.release_all(&mut out);
-        assert_eq!(out, vec![(1, 0)]);
+        assert_eq!(out, vec![EngineEvent::Key(1, 0)]);
+    }
+
+    #[test]
+    fn exec_action_fires_once_on_press_not_repeat_or_release() {
+        let cfg = Config::parse(SAMPLE_CONF).unwrap();
+        let mut eng = Engine::new(cfg);
+        let mut out = Vec::new();
+
+        eng.process_key(122, 1, &mut out); // Lang down
+        eng.process_key(2, 1, &mut out);   // KEY_1 down -> Exec
+        assert_eq!(
+            out,
+            vec![EngineEvent::Exec(
+                "/data/adb/kbdlayer/kbd-mark switch 1".to_string()
+            )]
+        );
+
+        // Repeat and release must be suppressed (never emit KEY_1 or re-exec)
+        eng.process_key(2, 2, &mut out);
+        assert!(out.is_empty());
+        eng.process_key(2, 0, &mut out);
+        assert!(out.is_empty());
+
+        // Release Lang
+        eng.process_key(122, 0, &mut out);
+        assert!(out.is_empty());
+
+        // KEY_1 outside layer passes through normally
+        eng.process_key(2, 1, &mut out);
+        assert_eq!(out, vec![EngineEvent::Key(2, 1)]);
+        eng.process_key(2, 0, &mut out);
+        assert_eq!(out, vec![EngineEvent::Key(2, 0)]);
+    }
+
+    #[test]
+    fn config_parses_exec_and_rejects_empty_exec() {
+        let ok = Config::parse("[layer.nav]\ntrigger = KEY_HANGEUL\nKEY_1 = EXEC  echo hi\n")
+            .unwrap();
+        assert_eq!(
+            ok.layers[0].bindings[2],
+            Some(Action::Exec("echo hi".to_string()))
+        );
+        assert!(ok.all_output_keys().is_empty());
+
+        assert!(Config::parse("[layer.nav]\ntrigger = KEY_HANGEUL\nKEY_1 = exec\n").is_err());
+        assert!(Config::parse("[layer.nav]\ntrigger = KEY_HANGEUL\nKEY_1 = exec   \n").is_err());
     }
 
     #[test]

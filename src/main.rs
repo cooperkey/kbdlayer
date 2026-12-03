@@ -5,8 +5,8 @@ mod engine;
 mod evdev;
 mod keycodes;
 
-use config::Config;
-use engine::Engine;
+use config::{Action, Config};
+use engine::{Engine, EngineEvent};
 use evdev::{
     daemonize, install_signal_handlers, poll_fds, InotifyWatcher, InputEvent, PhysicalKeyboard,
     PollFd, VirtualKeyboard, EAGAIN, EINTR, ENODEV, EV_KEY, POLLERR, POLLHUP, POLLIN, POLLNVAL,
@@ -82,7 +82,10 @@ fn print_config_summary(cfg: &Config) {
         let pairs: Vec<String> = layer
             .binding_pairs()
             .into_iter()
-            .map(|(s, d)| format!("{}->{}", keycode_name(s), keycode_name(d)))
+            .map(|(s, action)| match action {
+                Action::Key(d) => format!("{}->{}", keycode_name(s), keycode_name(*d)),
+                Action::Exec(cmd) => format!("{}->exec({cmd})", keycode_name(s)),
+            })
             .collect();
         println!(
             "[kbdlayer] layer.{}: trigger={} tap={} [{}]",
@@ -91,6 +94,27 @@ fn print_config_summary(cfg: &Config) {
             tap_str,
             pairs.join(", ")
         );
+    }
+}
+
+fn dispatch_events(
+    events: &[EngineEvent],
+    virt: Option<&VirtualKeyboard>,
+    key_batch: &mut Vec<(u16, i32)>,
+) {
+    key_batch.clear();
+    for ev in events {
+        match ev {
+            EngineEvent::Key(code, value) => key_batch.push((*code, *value)),
+            EngineEvent::Exec(cmd) => evdev::spawn_detached(cmd),
+        }
+    }
+    if !key_batch.is_empty() {
+        if let Some(v) = virt {
+            if let Err(e) = v.emit_batch(key_batch) {
+                eprintln!("[kbdlayer] uinput write error: {e}");
+            }
+        }
     }
 }
 
@@ -176,7 +200,8 @@ fn main() {
         code: 0,
         value: 0,
     }; 64];
-    let mut out_events: Vec<(u16, i32)> = Vec::with_capacity(8);
+    let mut out_events: Vec<EngineEvent> = Vec::with_capacity(8);
+    let mut key_batch: Vec<(u16, i32)> = Vec::with_capacity(8);
 
     while !SHUTDOWN_FLAG.load(Ordering::SeqCst) {
         if RELOAD_FLAG.swap(false, Ordering::SeqCst) {
@@ -187,9 +212,11 @@ fn main() {
                         || new_cfg.all_output_keys() != engine.config().all_output_keys();
 
                     engine.reload_config(new_cfg, &mut out_events);
-                    if let Some((_, virt)) = &attached {
-                        let _ = virt.emit_batch(&out_events);
-                    }
+                    dispatch_events(
+                        &out_events,
+                        attached.as_ref().map(|(_, v)| v),
+                        &mut key_batch,
+                    );
                     println!(
                         "[kbdlayer] config reloaded from {}",
                         opts.config_path.display()
@@ -259,9 +286,11 @@ fn main() {
         if (phys_revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
             println!("[kbdlayer] keyboard disconnected (revents=0x{phys_revents:x})");
             engine.release_all(&mut out_events);
-            if let Some((_, virt)) = &attached {
-                let _ = virt.emit_batch(&out_events);
-            }
+            dispatch_events(
+                &out_events,
+                attached.as_ref().map(|(_, v)| v),
+                &mut key_batch,
+            );
             attached = None;
             continue;
         }
@@ -284,9 +313,7 @@ fn main() {
                             if ev.type_ == EV_KEY {
                                 engine.process_key(ev.code, ev.value, &mut out_events);
                                 if !out_events.is_empty() {
-                                    if let Err(e) = virt.emit_batch(&out_events) {
-                                        eprintln!("[kbdlayer] uinput write error: {e}");
-                                    }
+                                    dispatch_events(&out_events, Some(virt), &mut key_batch);
                                 }
                             }
                         }
@@ -307,9 +334,11 @@ fn main() {
             if disconnected {
                 println!("[kbdlayer] keyboard device removed; waiting for reconnect");
                 engine.release_all(&mut out_events);
-                if let Some((_, virt)) = &attached {
-                    let _ = virt.emit_batch(&out_events);
-                }
+                dispatch_events(
+                    &out_events,
+                    attached.as_ref().map(|(_, v)| v),
+                    &mut key_batch,
+                );
                 attached = None;
             }
         }
@@ -317,9 +346,11 @@ fn main() {
 
     println!("[kbdlayer] shutting down cleanly");
     engine.release_all(&mut out_events);
-    if let Some((_, virt)) = &attached {
-        let _ = virt.emit_batch(&out_events);
-    }
+    dispatch_events(
+        &out_events,
+        attached.as_ref().map(|(_, v)| v),
+        &mut key_batch,
+    );
     drop(attached);
     if opts.daemon {
         let _ = fs::remove_file(&opts.pid_path);

@@ -10,6 +10,7 @@ Built as a lightweight, system-wide alternative to Accessibility-based keymapper
 
 - **Zero External Dependencies:** Pure Rust standard library + raw FFI bindings to Android Bionic `libc` and Linux `evdev` / `uinput` / `inotify` / `poll` syscalls (~324 KB stripped LTO release binary).
 - **Hold-Layer & Tap-Hold Support:** Define custom layer trigger keys (e.g. `Lang` / `KEY_HANGEUL` + `H/J/K/L` -> `Left/Down/Up/Right`) with optional `tap = none` or fallback tap keycode.
+- **Detached `exec` Actions & Persistent App Marks:** Bind keys to `exec <command>` (fire-and-forget via `/system/bin/sh`, automatically reaped with `SA_NOCLDWAIT`). Bundled `kbd-mark` switches directly to persistent `1..9` Android app slots when active in `recents`.
 - **Physical Scancode Operation:** Translates hardware Linux scancodes before Android's Key Character Map / layout overlays apply.
 - **Modifier Pass-Through:** Combines naturally with held modifiers (`Shift + Lang + H` emits `Shift + Left`, `Ctrl + Lang + H` emits `Ctrl + Left`, etc.).
 - **No Stuck Keys:** Tracks the virtual output keycode per pressed physical scancode (`[Option<u16>; 768]`). Releasing the layer trigger key _before_ releasing a mapped key still releases the mapped virtual keycode cleanly.
@@ -47,6 +48,8 @@ kbdlayer/
 ├── Cargo.toml           # Zero-dependency crate + size-optimized release profile
 ├── config.example.conf  # Example INI configuration
 ├── kbdlayer             # CLI management wrapper (build/start/stop/reload/status/log)
+├── kbd-mark             # Persistent 1..9 Android app mark manager & switcher
+├── recents              # Interactive fzf recent-apps switcher & mark editor
 ├── README.md
 └── src/
     ├── main.rs          # CLI args, daemon loop, poll(), SIGHUP reload, hotplug
@@ -67,11 +70,14 @@ kbdlayer/
 
 ### Setup from Scratch
 
-1. Clone or initialize the repository at `~/kbdlayer` and link the CLI wrapper:
+1. Clone or initialize the repository at `~/kbdlayer` and link the CLI wrappers:
 
    ```sh
-   chmod +x ~/kbdlayer/kbdlayer
+   chmod +x ~/kbdlayer/kbdlayer ~/kbdlayer/kbd-mark ~/kbdlayer/recents
    ln -sf ~/kbdlayer/kbdlayer "$PREFIX/bin/kbdlayer"
+   ln -sf ~/kbdlayer/kbd-mark "$PREFIX/bin/kbd-mark"
+   mkdir -p ~/.local/bin
+   ln -sf ~/kbdlayer/recents ~/.local/bin/recents
    ```
 
 2. Create your active configuration:
@@ -138,6 +144,10 @@ Defines a hold-activated layer. Layers are evaluated in declaration order.
   - `none` (or `noop`): Suppresses the trigger key even if tapped alone.
   - `<KEY>`: Emits a tap (`down` + `up`) of `<KEY>` on release if no other key was pressed while held.
 - `<SRC> = <DST>`: Maps physical key `<SRC>` to `<DST>` while the layer is held.
+- `<SRC> = exec <COMMAND>`: Spawns `<COMMAND>` asynchronously once on key press (never re-fires on hold repeat, suppresses key output). Used for `Lang + 1..9` app mark switching:
+  ```ini
+  KEY_1 = exec /data/adb/kbdlayer/kbd-mark switch 1
+  ```
 
 ### Key Names & Scancodes
 
@@ -172,6 +182,27 @@ KEY_M = KEY_PAGEDOWN
 
 ---
 
+## Persistent Android App Marks (`kbd-mark` & `recents`)
+
+`kbd-mark` stores persistent slot mappings (`1..9`) in `~/.config/kbdlayer/marks.conf` (`<slot>=<package/activity>`).
+
+- **Assigning & viewing marks in `recents`:**
+  Run `recents` in Termux. Each recent task displays its mark badge (`[1]`..`[9]` or `[-]`):
+  - `Tab`: Prompt for a slot `1..9` to assign to the highlighted app (reassigning overwrites previous slot or component).
+  - `Ctrl-U`: Remove the mark from the highlighted app.
+  - `Enter`: Switch to the selected task immediately.
+- **Switching (`Lang + 1..9`):**
+  `kbd-mark switch <1-9>` checks `dumpsys activity recents` and brings the marked component to the front **only if it is currently active in recents**; if it has been closed/swiped away, it does nothing.
+- **CLI management:**
+  ```sh
+  kbd-mark list
+  kbd-mark set 1 com.termux/.app.TermuxActivity
+  kbd-mark unset 1
+  kbd-mark switch 1
+  ```
+
+---
+
 ## CLI & Zero-Reboot Workflows
 
 ### Wrapper Commands
@@ -195,6 +226,20 @@ kbdlayer [-c CONFIG] [-d] [--pid PID] [--log LOG] [--test-config]
 
 - **Edit bindings without rebooting:** Edit `~/.config/kbdlayer/config.conf`, run `kbdlayer test-config`, then run `kbdlayer reload`. Invalid configs are rejected on `SIGHUP` while keeping the active config running. (If `device_name`, `virtual_name`, or the set of output keycodes changed, `kbdlayer` automatically reattaches `/dev/uinput` with updated capabilities.)
 - **Recompile code without rebooting:** Edit source under `~/kbdlayer/src/`, then run `kbdlayer build && kbdlayer restart`.
+
+### Environment Variables
+
+All shell wrappers respect environment overrides so paths do not need to be hardcoded:
+
+| Variable | Default | Used by |
+| :--- | :--- | :--- |
+| `KBDLAYER_CONFIG` | `${XDG_CONFIG_HOME:-$HOME/.config}/kbdlayer/config.conf` | `kbdlayer` |
+| `KBDLAYER_MARKS_FILE` | `${XDG_CONFIG_HOME:-$HOME/.config}/kbdlayer/marks.conf` (`/data/data/com.termux/files/home/.config/kbdlayer/marks.conf` under root `kbd-mark`) | `kbd-mark`, `recents` |
+| `KBDLAYER_BIN_DIR` | `/data/adb/kbdlayer` | `kbdlayer` |
+| `KBDLAYER_PID_FILE` | `/data/local/tmp/kbdlayer.pid` | `kbdlayer` |
+| `KBDLAYER_LOG_FILE` | `/data/local/tmp/kbdlayer.log` | `kbdlayer` |
+| `KBDLAYER_REPO_DIR` | Directory containing `kbdlayer` script | `kbdlayer` |
+| `KBD_MARK` | Sibling `kbd-mark` script (or `PATH`) | `recents` |
 
 ---
 

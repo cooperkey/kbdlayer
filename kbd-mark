@@ -1,0 +1,145 @@
+#!/system/bin/sh
+# kbd-mark: Persistent 1..9 Android task marks for kbdlayer.
+# Pure /system/bin/sh — runs cleanly as root without Termux PATH.
+
+MARKS_FILE="${KBDLAYER_MARKS_FILE:-/data/data/com.termux/files/home/.config/kbdlayer/marks.conf}"
+
+valid_slot() {
+    case "$1" in
+        [1-9]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+cmd_switch() {
+    slot="$1"
+    valid_slot "$slot" || exit 0
+    [ -r "$MARKS_FILE" ] || exit 0
+
+    target_cmp=""
+    while IFS='=' read -r k v; do
+        [ -n "$k" ] || continue
+        case "$k" in
+            \#*) continue ;;
+        esac
+        if [ "$k" = "$slot" ]; then
+            target_cmp="$v"
+            break
+        fi
+    done < "$MARKS_FILE"
+    [ -n "$target_cmp" ] || exit 0
+
+    in_task=0
+    task_idx=""
+    found=0
+    top_cmp=""
+
+    # Parse `dumpsys activity recents` in pure shell (no awk/sed/python forks).
+    while IFS= read -r line; do
+        case "$line" in
+            *' * Recent #'*': Task{'*)
+                in_task=1
+                tmp="${line#*Recent #}"
+                task_idx="${tmp%%:*}"
+                continue
+                ;;
+        esac
+        [ "$in_task" -eq 1 ] || continue
+        case "$line" in
+            *'cmp='*)
+                seg="${line#*cmp=}"
+                cmp="${seg%%[ \}]*}"
+                in_task=0
+                case "$cmp" in
+                    *RecentsActivity*|*FallbackHome*|*com.android.systemui*)
+                        continue
+                        ;;
+                esac
+                if [ -z "$top_cmp" ] && [ "$task_idx" = "0" ]; then
+                    top_cmp="$cmp"
+                fi
+                if [ "$cmp" = "$target_cmp" ]; then
+                    found=1
+                fi
+                ;;
+        esac
+    done <<EOF
+$(/system/bin/dumpsys activity recents 2>/dev/null)
+EOF
+
+    [ "$found" -eq 1 ] || exit 0
+    [ "$top_cmp" = "$target_cmp" ] && exit 0
+
+    /system/bin/cmd activity start-activity --activity-reorder-to-front -n "$target_cmp" >/dev/null 2>&1
+}
+
+write_marks_filtered() {
+    drop_slot="$1"
+    drop_cmp="$2"
+    add_slot="$3"
+    add_cmp="$4"
+
+    dir="${MARKS_FILE%/*}"
+    [ -d "$dir" ] || mkdir -p "$dir"
+    tmp="${MARKS_FILE}.tmp.$$"
+    : > "$tmp"
+
+    for s in 1 2 3 4 5 6 7 8 9; do
+        if [ -n "$add_slot" ] && [ "$s" = "$add_slot" ]; then
+            printf '%s=%s\n' "$s" "$add_cmp" >> "$tmp"
+            continue
+        fi
+        [ -r "$MARKS_FILE" ] || continue
+        while IFS='=' read -r k v; do
+            [ "$k" = "$s" ] || continue
+            [ -n "$v" ] || continue
+            [ -n "$drop_slot" ] && [ "$k" = "$drop_slot" ] && continue
+            [ -n "$drop_cmp" ] && [ "$v" = "$drop_cmp" ] && continue
+            printf '%s=%s\n' "$k" "$v" >> "$tmp"
+            break
+        done < "$MARKS_FILE"
+    done
+
+    chmod 644 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$MARKS_FILE"
+}
+
+cmd_set() {
+    slot="$1"
+    cmp="$2"
+    if ! valid_slot "$slot" || [ -z "$cmp" ]; then
+        echo "Usage: kbd-mark set <1-9> <pkg/activity>" >&2
+        exit 2
+    fi
+    write_marks_filtered "$slot" "$cmp" "$slot" "$cmp"
+}
+
+cmd_unset() {
+    arg="$1"
+    if [ -z "$arg" ]; then
+        echo "Usage: kbd-mark unset <1-9|pkg/activity>" >&2
+        exit 2
+    fi
+    if valid_slot "$arg"; then
+        write_marks_filtered "$arg" "" "" ""
+    else
+        write_marks_filtered "" "$arg" "" ""
+    fi
+}
+
+cmd_list() {
+    if [ -r "$MARKS_FILE" ]; then
+        cat "$MARKS_FILE"
+    fi
+}
+
+case "${1:-list}" in
+    switch) cmd_switch "${2:-}" ;;
+    set)    cmd_set "${2:-}" "${3:-}" ;;
+    unset)  cmd_unset "${2:-}" ;;
+    list)   cmd_list ;;
+    *)
+        echo "Usage: kbd-mark {switch <1-9>|set <1-9> <cmp>|unset <1-9|cmp>|list}" >&2
+        exit 2
+        ;;
+esac

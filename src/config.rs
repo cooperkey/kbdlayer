@@ -13,12 +13,18 @@ pub enum TapAction {
     Key(u16),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Key(u16),
+    Exec(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct LayerConfig {
     pub name: String,
     pub trigger: u16,
     pub tap: TapAction,
-    pub bindings: [Option<u16>; KEY_MAX + 1],
+    pub bindings: Vec<Option<Action>>,
 }
 
 impl LayerConfig {
@@ -27,15 +33,15 @@ impl LayerConfig {
             name,
             trigger,
             tap,
-            bindings: [None; KEY_MAX + 1],
+            bindings: vec![None; KEY_MAX + 1],
         }
     }
 
-    pub fn binding_pairs(&self) -> Vec<(u16, u16)> {
+    pub fn binding_pairs(&self) -> Vec<(u16, &Action)> {
         self.bindings
             .iter()
             .enumerate()
-            .filter_map(|(src, dst)| dst.map(|d| (src as u16, d)))
+            .filter_map(|(src, dst)| dst.as_ref().map(|d| (src as u16, d)))
             .collect()
     }
 }
@@ -69,7 +75,7 @@ impl Config {
             line: usize,
             trigger: Option<u16>,
             tap: TapAction,
-            raw_bindings: Vec<(usize, u16, u16)>,
+            raw_bindings: Vec<(usize, u16, Action)>,
         }
 
         let mut device_name = DEFAULT_DEVICE_NAME.to_string();
@@ -173,10 +179,18 @@ impl Config {
                         let src = parse_keycode(key).ok_or_else(|| {
                             format!("line {line_no}: unknown layer source key `{key}`")
                         })?;
-                        let dst = parse_keycode(val).ok_or_else(|| {
-                            format!("line {line_no}: unknown layer target key `{val}`")
-                        })?;
-                        layer.raw_bindings.push((line_no, src, dst));
+                        let action = if let Some(cmd) = parse_exec_value(val) {
+                            if cmd.is_empty() {
+                                return Err(format!("line {line_no}: empty command after `exec`"));
+                            }
+                            Action::Exec(cmd.to_string())
+                        } else {
+                            let dst = parse_keycode(val).ok_or_else(|| {
+                                format!("line {line_no}: unknown layer target key `{val}`")
+                            })?;
+                            Action::Key(dst)
+                        };
+                        layer.raw_bindings.push((line_no, src, action));
                     }
                 }
             }
@@ -230,8 +244,10 @@ impl Config {
             if let TapAction::Key(k) = layer.tap {
                 present[usize::from(k)] = true;
             }
-            for dst in layer.bindings.iter().flatten() {
-                present[usize::from(*dst)] = true;
+            for action in layer.bindings.iter().flatten() {
+                if let Action::Key(dst) = action {
+                    present[usize::from(*dst)] = true;
+                }
             }
         }
         present
@@ -240,6 +256,16 @@ impl Config {
             .filter_map(|(code, &on)| on.then_some(code as u16))
             .collect()
     }
+}
+
+fn parse_exec_value(val: &str) -> Option<&str> {
+    if val.len() >= 4 && val.as_bytes()[..4].eq_ignore_ascii_case(b"exec") {
+        let rest = &val[4..];
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim());
+        }
+    }
+    None
 }
 
 fn strip_comment(line: &str) -> &str {
