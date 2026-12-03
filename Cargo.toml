@@ -1,0 +1,14 @@
+[package]
+name = "kbdlayer"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Linux evdev/uinput layer remapper daemon for Android"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

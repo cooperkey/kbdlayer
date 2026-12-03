@@ -1,0 +1,121 @@
+#!/data/data/com.termux/files/usr/bin/sh
+set -eu
+
+REPO_DIR="/data/data/com.termux/files/home/kbdlayer"
+BIN_SRC="$REPO_DIR/target/release/kbdlayer"
+BIN_DST="/data/adb/kbdlayer/kbdlayer"
+CONF_FILE="/data/data/com.termux/files/home/.config/kbdlayer/config.conf"
+PID_FILE="/data/local/tmp/kbdlayer.pid"
+LOG_FILE="/data/local/tmp/kbdlayer.log"
+
+get_pid() {
+    su -c "cat '$PID_FILE' 2>/dev/null || true" | tr -d '[:space:]'
+}
+
+is_running() {
+    pid="$1"
+    [ -n "$pid" ] && su -c "kill -0 '$pid' 2>/dev/null"
+}
+
+cmd_build() {
+    echo "[*] Building release binary in $REPO_DIR..."
+    (cd "$REPO_DIR" && cargo build --release)
+    echo "[*] Installing to $BIN_DST..."
+    su -c "mkdir -p /data/adb/kbdlayer && cp '$BIN_SRC' '$BIN_DST' && chmod 755 '$BIN_DST' && chown root:root '$BIN_DST'"
+    echo "[+] Installed: $BIN_DST"
+}
+
+cmd_test_config() {
+    if su -c "[ -x '$BIN_DST' ]"; then
+        su -c "'$BIN_DST' --test-config -c '$CONF_FILE'"
+    else
+        (cd "$REPO_DIR" && cargo run --quiet -- --test-config -c "$CONF_FILE")
+    fi
+}
+
+cmd_start() {
+    pid="$(get_pid)"
+    if is_running "$pid"; then
+        echo "[*] kbdlayer is already running (pid=$pid)"
+        return 0
+    fi
+    if ! su -c "[ -x '$BIN_DST' ]"; then
+        echo "[!] $BIN_DST not found; run 'kbdlayer build' first" >&2
+        return 1
+    fi
+    su -c "'$BIN_DST' --test-config -c '$CONF_FILE' >/dev/null"
+    su -c "'$BIN_DST' -d -c '$CONF_FILE' --pid '$PID_FILE' --log '$LOG_FILE'"
+    sleep 0.3
+    pid="$(get_pid)"
+    if is_running "$pid"; then
+        echo "[+] kbdlayer started (pid=$pid)"
+    else
+        echo "[!] kbdlayer failed to start; check $LOG_FILE" >&2
+        return 1
+    fi
+}
+
+cmd_stop() {
+    pid="$(get_pid)"
+    if ! is_running "$pid"; then
+        echo "[*] kbdlayer is not running"
+        su -c "rm -f '$PID_FILE'"
+        return 0
+    fi
+    su -c "kill -TERM '$pid' 2>/dev/null || true"
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if ! is_running "$pid"; then
+            su -c "rm -f '$PID_FILE'"
+            echo "[+] kbdlayer stopped"
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    echo "[!] Force killing pid=$pid"
+    su -c "kill -KILL '$pid' 2>/dev/null || true; rm -f '$PID_FILE'"
+}
+
+cmd_reload() {
+    pid="$(get_pid)"
+    if ! is_running "$pid"; then
+        echo "[!] kbdlayer is not running" >&2
+        return 1
+    fi
+    su -c "kill -HUP '$pid'"
+    sleep 0.2
+    echo "[+] Sent SIGHUP to pid=$pid"
+    su -c "tail -n 10 '$LOG_FILE' 2>/dev/null || true"
+}
+
+cmd_status() {
+    pid="$(get_pid)"
+    if is_running "$pid"; then
+        echo "[+] Running: pid=$pid"
+        su -c "ps -p '$pid' -o pid,ppid,%cpu,rss,comm 2>/dev/null || ps -ef | grep '[k]bdlayer'"
+    else
+        echo "[-] Stopped"
+    fi
+    echo "--- Android InputReader virtual device ---"
+    su -c "dumpsys input | grep -A 14 'Book Cover Keyboard Slim (Virtual)' || echo '(not registered)'"
+}
+
+cmd_log() {
+    su -c "cat '$LOG_FILE' 2>/dev/null || echo '(no log file yet)'"
+}
+
+case "${1:-status}" in
+    build)       cmd_build ;;
+    test-config) cmd_test_config ;;
+    start)       cmd_start ;;
+    stop)        cmd_stop ;;
+    restart)     cmd_stop; cmd_start ;;
+    reload)      cmd_reload ;;
+    status)      cmd_status ;;
+    log)         cmd_log ;;
+    *)
+        echo "Usage: kbdlayer {build|test-config|start|stop|restart|reload|status|log}"
+        exit 2
+        ;;
+esac
